@@ -25,19 +25,22 @@ The first run of a tree executes every covered mutant. Start with the file you a
 ./mutator --use-existing-coverage   # read reports already on disk
 ./mutator --test-command "pytest -q tests/test_demo.py"
 ./mutator --max-workers 3 src/demo/core.clj
+./mutator --file-lines src/a.py=4,9 src/a.py src/b.py   # lines of one file
 ```
 
 Once a snapshot exists, the next run is differential. It reruns survivors and every site in a function whose text changed. Killed mutants in an unchanged function stay killed. `--since-last-run` is that same selection. `--mutate-all` ignores it.
+
+`--lines` limits every file to the same line numbers. `--file-lines <path>=<lines>` gives one file its own, in place of `--lines`; repeat it for each file. A run over several files that each changed on different lines then mutates only each file's own lines, and still runs the baseline once.
 
 Exit `0` when every executed mutant was killed. Exit `2` when the baseline tests fail. Exit `3` when a mutant survives. A failed baseline does not rewrite the snapshot.
 
 ## Workers
 
-Mutants of one file run at the same time. The default is one worker per core. `--max-workers` sets the cap. The run uses the smaller of that cap, the number of cores, and the number of selected sites. Files are still taken one at a time.
+Mutants run at the same time. The default is one worker per core. `--max-workers` sets the cap. The run uses the smaller of that cap, the number of cores, and the number of selected sites. Every file of a run shares the workers: the mutants wait in one queue, in file order, and a worker that finds no more of one file's mutants takes the next file's, so no worker waits for a file's last mutant.
 
-Each worker is a directory under `target/mutation-workers`. The file being mutated is a private copy. A module that reaches that file through a relative import is copied too, so Node resolves the import to the private copy. The rest of the tree is linked. The original files stay as they are. The overlay is removed when that file's mutants finish.
+Each worker is a directory under `target/mutation-workers`. The file being mutated is a private copy. A module that reaches that file through a relative import is copied too, so Node resolves the import to the private copy. The rest of the tree is linked. The original files stay as they are. A worker that moves to another file removes its overlay and makes one for that file. Every overlay is removed when the run ends.
 
-The baseline still runs once, in the real tree, before any worker starts. The mutant command then runs inside the worker, in the same directory it would have used in the real tree, so a relative path such as `src` or `./pkg` refers to the overlay. A copy left under `target/mutator-backup/` by an interrupted older run is restored before a non-scan run.
+The baseline still runs once for each test command, in the real tree, before any worker starts. The mutant command then runs inside the worker, in the same directory it would have used in the real tree, so a relative path such as `src` or `./pkg` refers to the overlay. A copy left under `target/mutator-backup/` by an interrupted older run is restored before a non-scan run.
 
 ## Snapshot
 
