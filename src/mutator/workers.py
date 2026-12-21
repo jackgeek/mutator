@@ -2,8 +2,9 @@
 
 Each worker is a directory under target/mutation-workers. Project files are
 linked in. The file under test is a private copy, so workers can mutate it at
-the same time without touching the original tree. The overlay is removed when
-the file's mutants finish.
+the same time without touching the original tree. Every file of a run shares one
+pool of workers: a worker that runs out of one file's mutants moves to the next
+file's, with a new overlay, and every overlay is removed when the run ends.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock
@@ -287,22 +289,28 @@ def _overlay(worker: Path, root: Path, relative: str, original: bytes) -> None:
     destination.write_bytes(original)
 
 
+def create_worker(
+    worker: Path, root: Path, relative: str, original: bytes, importers: set[str]
+) -> Path:
+    """An overlay of ``root`` at ``worker`` with a private copy of ``relative``."""
+
+    worker.mkdir(parents=True, exist_ok=True)
+    _copy_configs(worker, root, relative)
+    _link_children(worker, root, {relative.split("/", 1)[0]})
+    _overlay(worker, root, relative, original)
+    for importer in importers:
+        _copy_importer(worker, root, importer)
+    return worker
+
+
 def create_workers(
     base: Path, root: Path, relative: str, original: bytes, count: int
 ) -> list[Path]:
-    created = []
-    first = relative.split("/", 1)[0]
     importers = importers_of(root, relative)
-    for index in range(count):
-        worker = base / f"worker-{index}"
-        worker.mkdir(parents=True, exist_ok=True)
-        _copy_configs(worker, root, relative)
-        _link_children(worker, root, {first})
-        _overlay(worker, root, relative, original)
-        for importer in importers:
-            _copy_importer(worker, root, importer)
-        created.append(worker)
-    return created
+    return [
+        create_worker(base / f"worker-{index}", root, relative, original, importers)
+        for index in range(count)
+    ]
 
 
 def mapped_cwd(worker: Path, root: Path, cwd: Path) -> Path:
@@ -344,123 +352,100 @@ def _execute(
     return "survived"
 
 
-def _drain(
-    directory: Path,
-    pending: Queue,
-    lock: Lock,
-    outcomes: dict[str, str],
-    root: Path,
-    relative: str,
-    original: bytes,
-    runner,
-    command: Command,
-    cwd: Path,
-    timeout: float,
-    file_key: str,
-) -> None:
-    while True:
-        try:
-            site = pending.get_nowait()
-        except Empty:
-            return
-        if runner.verbose:
-            with lock:
-                _report(file_key, site)
-        status = _execute(
-            directory,
-            site,
-            root,
-            relative,
-            original,
-            runner,
-            command,
-            cwd,
-            timeout,
-            file_key,
-        )
-        with lock:
-            outcomes[site.mutation_id] = status
-
-
 def _report(file_key: str, site: Site) -> None:
     print(f"{file_key}:{site.line} {site.description}", file=sys.stderr)
 
 
-def _run_all(
-    directories: list[Path],
-    sites: list[Site],
-    outcomes: dict[str, str],
-    root: Path,
-    relative: str,
-    original: bytes,
-    runner,
-    command: Command,
-    cwd: Path,
-    timeout: float,
-    file_key: str,
-) -> None:
+@dataclass
+class Batch:
+    """One file's selected sites and how to test them. ``outcomes`` gains each site's
+    status as its mutant finishes."""
+
+    source: Path
+    original: bytes
+    sites: list[Site]
+    command: Command
+    cwd: Path
+    timeout: float
+    file_key: str
+    outcomes: dict[str, str]
+
+
+@dataclass(frozen=True)
+class _File:
+    """A batch's file as its overlays need it."""
+
+    batch: Batch
+    relative: str
+    importers: frozenset[str]
+
+
+def _files(root: Path, batches: list[Batch]) -> list[_File]:
+    files = []
+    for batch in batches:
+        relative = batch.source.resolve().relative_to(root.resolve()).as_posix()
+        files.append(_File(batch, relative, frozenset(importers_of(root, relative))))
+    return files
+
+
+def _drain(worker: Path, pending: Queue, lock: Lock, root: Path, runner) -> None:
+    """Runs mutants from ``pending`` until it is empty. The worker keeps one overlay, of
+    the file it last mutated, and makes a new one when the next mutant is another file's."""
+
+    held = None
+    while True:
+        try:
+            file, site = pending.get_nowait()
+        except Empty:
+            return
+        batch = file.batch
+        if file is not held:
+            if held is not None:
+                delete_tree(worker)
+            create_worker(worker, root, file.relative, batch.original, file.importers)
+            held = file
+        if runner.verbose:
+            with lock:
+                _report(batch.file_key, site)
+        status = _execute(
+            worker,
+            site,
+            root,
+            file.relative,
+            batch.original,
+            runner,
+            batch.command,
+            batch.cwd,
+            batch.timeout,
+            batch.file_key,
+        )
+        with lock:
+            batch.outcomes[site.mutation_id] = status
+
+
+def run_batches(root: Path, batches: list[Batch], max_workers: int | None, runner) -> None:
+    """Mutate every batch's sites in one pool of overlays of ``root``. The sources stay put.
+
+    The sites wait in one queue, in file order, so a worker that finds no more of its file's
+    mutants takes the next file's instead of waiting for its file's last mutant.
+    """
+
     pending: Queue = Queue()
-    for site in sites:
-        pending.put(site)
-    lock = Lock()
-    with ThreadPoolExecutor(max_workers=len(directories)) as pool:
-        futures = [
-            pool.submit(
-                _drain,
-                directory,
-                pending,
-                lock,
-                outcomes,
-                root,
-                relative,
-                original,
-                runner,
-                command,
-                cwd,
-                timeout,
-                file_key,
-            )
-            for directory in directories
-        ]
-        for future in futures:
-            future.result()
-
-
-def run_mutants(
-    root: Path,
-    source: Path,
-    original: bytes,
-    sites: list[Site],
-    max_workers: int | None,
-    runner,
-    command: Command,
-    cwd: Path,
-    timeout: float,
-    file_key: str,
-    outcomes: dict[str, str],
-) -> None:
-    """Mutate ``sites`` in parallel overlays of ``root``. The source stays put."""
-
-    if not sites:
+    for file in _files(root, batches):
+        for site in file.batch.sites:
+            pending.put((file, site))
+    if pending.empty():
         return
     base = new_run_dir(root)
+    lock = Lock()
     try:
-        relative = source.resolve().relative_to(root.resolve()).as_posix()
-        directories = create_workers(
-            base, root, relative, original, worker_count(len(sites), max_workers)
-        )
-        _run_all(
-            directories,
-            sites,
-            outcomes,
-            root,
-            relative,
-            original,
-            runner,
-            command,
-            cwd,
-            timeout,
-            file_key,
-        )
+        count = worker_count(pending.qsize(), max_workers)
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            futures = [
+                pool.submit(_drain, base / f"worker-{index}", pending, lock, root, runner)
+                for index in range(count)
+            ]
+            for future in futures:
+                future.result()
     finally:
         delete_tree(base)

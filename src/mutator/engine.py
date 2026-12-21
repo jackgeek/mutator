@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from mutator.crapper_link import ensure_crapper
@@ -11,7 +12,7 @@ from mutator.metrics import load_history, source_key, write_results
 from mutator.model import FormResult, RunResult, Site
 from mutator.report import format_scan
 from mutator.runner import Command, CommandRunner, display_command, test_plan
-from mutator.workers import run_mutants
+from mutator.workers import Batch, run_batches
 
 
 def restore_backups(root: Path) -> list[Path]:
@@ -206,7 +207,7 @@ def _baseline_failure(file_key: str, command: Command, tail: str) -> RunResult:
     return RunResult(path=file_key, forms=[], written=[], baseline_failed=True, baseline_message=message)
 
 
-def _apply_selected(
+def _batch(
     path,
     root,
     original,
@@ -218,8 +219,9 @@ def _apply_selected(
     file_key,
     baselines,
     outcomes,
-    max_workers,
-) -> RunResult | None:
+) -> Batch | RunResult | None:
+    """The batch that runs `selected`, a failed baseline's result, or None with nothing to run."""
+
     if not selected:
         return None
     command, cwd = test_plan(root, path, language, test_command)
@@ -229,20 +231,7 @@ def _apply_selected(
     if not ok:
         return _baseline_failure(file_key, command, tail)
     timeout = max(2.0, seconds * timeout_factor)
-    run_mutants(
-        root,
-        path,
-        original,
-        selected,
-        max_workers,
-        runner,
-        command,
-        cwd,
-        timeout,
-        file_key,
-        outcomes,
-    )
-    return None
+    return Batch(path, original, selected, command, cwd, timeout, file_key, outcomes)
 
 
 def _statuses(found: list[Site], covered: dict[str, bool], outcomes: dict[str, str]) -> dict[str, str]:
@@ -260,25 +249,46 @@ def _restore_if_dirty(path: Path, original: bytes) -> None:
         path.write_bytes(original)
 
 
-def mutate_file(
-    path: Path,
+@dataclass(frozen=True)
+class Target:
+    """A file to mutate, the lines its coverage report marks as hit, and the only lines to
+    mutate, or None for every line."""
+
+    path: Path
+    covered_lines: set[int] | None
+    lines: set[int] | None
+
+
+@dataclass
+class _Prepared:
+    """A file whose mutants are ready to run, and what scoring it after the run needs."""
+
+    path: Path
+    file_key: str
+    original: bytes
+    source: str
+    found: list[Site]
+    covered: dict[str, bool]
+    outcomes: dict[str, str]
+    lines: set[int] | None
+    batch: Batch | None
+
+
+def _prepare(
+    target: Target,
     root: Path,
     *,
     runner: CommandRunner,
-    covered_lines: set[int] | None,
     ignore_coverage: bool,
     mutate_all: bool,
-    lines: set[int] | None,
     test_command: str | None,
     timeout_factor: float,
     mutation_warning: int,
     baselines: dict[tuple[tuple[str, ...], str], tuple[bool, float, str]],
-    max_workers: int | None = None,
-) -> RunResult:
-    """Mutate one file and write its namespaces into `.metrics/mutate`."""
+) -> _Prepared | RunResult:
+    """The file's selected mutants, ready to run, or its result when it has none to run."""
 
-    root = root.resolve()
-    path = path.resolve()
+    path = target.path.resolve()
     crapper = ensure_crapper()
     language = crapper.discover.language_of(path)
     file_key = source_key(path, root)
@@ -289,14 +299,14 @@ def mutate_file(
         return RunResult(path=file_key, forms=[], written=[], skipped="file is not UTF-8")
     original, source = decoded
     found = sites_in_file(source, path, root, file_key)
-    covered = _coverage_map(found, covered_lines, ignore_coverage)
-    _warn_uncovered(file_key, found, covered_lines, ignore_coverage)
+    covered = _coverage_map(found, target.covered_lines, ignore_coverage)
+    _warn_uncovered(file_key, found, target.covered_lines, ignore_coverage)
     history = load_history(root, file_key)
     digests = form_digests(source, path, root)
-    selected = _select(found, covered, history, digests, mutate_all, lines)
+    selected = _select(found, covered, history, digests, mutate_all, target.lines)
     outcomes = _carry_forward(found, covered, history, digests)
     _warn_many(file_key, selected, mutation_warning)
-    failure = _apply_selected(
+    batch = _batch(
         path,
         root,
         original,
@@ -308,20 +318,89 @@ def mutate_file(
         file_key,
         baselines,
         outcomes,
-        max_workers,
     )
-    if failure is not None:
-        return failure
-    forms = _forms(source, path, root, file_key, found, covered, outcomes, lines)
-    written = write_results(root, file_key, forms, outcomes)
-    _restore_if_dirty(path, original)
+    if isinstance(batch, RunResult):
+        return batch
+    return _Prepared(
+        path, file_key, original, source, found, covered, outcomes, target.lines, batch
+    )
+
+
+def _finish(prepared: _Prepared, root: Path) -> RunResult:
+    """Scores the file's mutants and writes its namespaces into `.metrics/mutate`."""
+
+    forms = _forms(
+        prepared.source,
+        prepared.path,
+        root,
+        prepared.file_key,
+        prepared.found,
+        prepared.covered,
+        prepared.outcomes,
+        prepared.lines,
+    )
+    written = write_results(root, prepared.file_key, forms, prepared.outcomes)
+    _restore_if_dirty(prepared.path, prepared.original)
     return RunResult(
-        path=file_key,
+        path=prepared.file_key,
         forms=forms,
         written=[item.as_posix() for item in written],
-        sites=found,
-        statuses=_statuses(found, covered, outcomes),
+        sites=prepared.found,
+        statuses=_statuses(prepared.found, prepared.covered, prepared.outcomes),
     )
+
+
+def mutate_files(
+    targets: list[Target],
+    root: Path,
+    *,
+    runner: CommandRunner,
+    ignore_coverage: bool,
+    mutate_all: bool,
+    test_command: str | None,
+    timeout_factor: float,
+    mutation_warning: int,
+    baselines: dict[tuple[tuple[str, ...], str], tuple[bool, float, str]],
+    max_workers: int | None = None,
+) -> list[RunResult]:
+    """Mutate the targets' files in one pool of workers and write each file's namespaces
+    into `.metrics/mutate`. The results are in the targets' order."""
+
+    root = root.resolve()
+    prepared = [
+        _prepare(
+            target,
+            root,
+            runner=runner,
+            ignore_coverage=ignore_coverage,
+            mutate_all=mutate_all,
+            test_command=test_command,
+            timeout_factor=timeout_factor,
+            mutation_warning=mutation_warning,
+            baselines=baselines,
+        )
+        for target in targets
+    ]
+    batches = [
+        item.batch
+        for item in prepared
+        if isinstance(item, _Prepared) and item.batch is not None
+    ]
+    run_batches(root, batches, max_workers, runner)
+    return [_finish(item, root) if isinstance(item, _Prepared) else item for item in prepared]
+
+
+def mutate_file(
+    path: Path,
+    root: Path,
+    *,
+    covered_lines: set[int] | None,
+    lines: set[int] | None,
+    **options,
+) -> RunResult:
+    """Mutate one file and write its namespaces into `.metrics/mutate`."""
+
+    return mutate_files([Target(path, covered_lines, lines)], root, **options)[0]
 
 
 def scan_file(

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mutator.crapper_link import ensure_crapper
 from mutator.coverage import covered_lines
-from mutator.engine import mutate_file, restore_backups, scan_file
+from mutator.engine import Target, mutate_files, restore_backups, scan_file
 from mutator.report import format_results, format_site_log
 from mutator.runner import CommandRunner
 
@@ -79,6 +79,10 @@ Options:
                                 functions. This is the default when a snapshot
                                 exists.
   --lines <n,n,...>             Run only mutations on these source lines.
+  --file-lines <path>=<n,n,...> Run only mutations on these lines of this
+                                file, in place of --lines. May be repeated.
+                                The path is relative to the project root and
+                                must be one of the files the run mutates.
   --no-coverage                 Treat every site as covered.
   --use-existing-coverage       Read coverage already on disk. Same as
                                 --reuse-coverage.
@@ -93,8 +97,8 @@ Options:
                                 2 seconds.
   --mutation-warning <number>   Warn when a file selects more covered sites
                                 than this. Default: 50.
-  --max-workers <number>        Run at most this many mutants of one file at
-                                once. Default: one per core. The run uses the
+  --max-workers <number>        Run at most this many mutants at once.
+                                Default: one per core. The run uses the
                                 smaller of this limit, the cores, and the
                                 number of selected sites.
   --verbose                     Print each test command and each mutant.
@@ -110,9 +114,10 @@ named {_skipped_directory_text()} are skipped.
 The default, once a snapshot exists, reruns survivors and sites in functions
 whose text changed. Killed mutants in unchanged functions are kept.
 
-Selected mutants of one file run at the same time, one worker per core unless
---max-workers says otherwise. A worker is a symlink overlay under
-target/mutation-workers with its own copy of the mutated file. The project
+Selected mutants run at the same time, one worker per core unless
+--max-workers says otherwise, and the workers share every file's mutants: one
+that finishes its file's mutants takes the next file's. A worker is a symlink
+overlay under target/mutation-workers with its own copy of the file it mutates. The project
 tree is left unchanged. A copy left under target/mutator-backup/ by an
 interrupted older run is restored before a non-scan run.
 
@@ -146,6 +151,7 @@ class Options:
     mutate_all: bool = False
     since_last_run: bool = False
     lines: set[int] | None = None
+    file_lines: dict[str, set[int]] = field(default_factory=dict)
     no_coverage: bool = False
     use_existing_coverage: bool = False
     coverage_command: str | None = None
@@ -186,6 +192,13 @@ def _lines(value: str) -> set[int]:
     if not found:
         raise ValueError("--lines requires a line number")
     return found
+
+
+def _file_lines(value: str) -> tuple[str, set[int]]:
+    path, separator, lines = value.rpartition("=")
+    if not separator or not path:
+        raise ValueError("--file-lines requires <path>=<n,n,...>")
+    return path, _lines(lines)
 
 
 def parse_args(argv: list[str] | None = None) -> Options:
@@ -229,6 +242,11 @@ def parse_args(argv: list[str] | None = None) -> Options:
                 continue
             if arg == "--lines":
                 options.lines = _lines(_take(args, index, arg))
+                index += 2
+                continue
+            if arg == "--file-lines":
+                path, lines = _file_lines(_take(args, index, arg))
+                options.file_lines[path] = lines
                 index += 2
                 continue
             if arg == "--no-coverage":
@@ -488,7 +506,7 @@ def _restore(root: Path) -> None:
         print(f"Restored {path} from an interrupted mutation.", file=sys.stderr)
 
 
-def _scan(options: Options, root: Path, files: list[Path]) -> int:
+def _scan(options: Options, root: Path, files: list[Path], lines) -> int:
     for path in files:
         print(
             scan_file(
@@ -496,7 +514,7 @@ def _scan(options: Options, root: Path, files: list[Path]) -> int:
                 root,
                 covered_lines=_coverage_for(options, root, path),
                 ignore_coverage=options.no_coverage,
-                lines=options.lines,
+                lines=lines(path),
             ),
             end="",
         )
@@ -526,28 +544,24 @@ def _finish(baseline_failed: bool, survived: bool) -> int:
     return 0
 
 
-def _mutate_files(options: Options, root: Path, files: list[Path]) -> int:
-    runner = CommandRunner(verbose=options.verbose)
-    baselines: dict[tuple[tuple[str, ...], str], tuple[bool, float, str]] = {}
+def _mutate_files(options: Options, root: Path, files: list[Path], lines) -> int:
+    results = mutate_files(
+        [Target(path, _coverage_for(options, root, path), lines(path)) for path in files],
+        root,
+        runner=CommandRunner(verbose=options.verbose),
+        ignore_coverage=options.no_coverage,
+        mutate_all=options.mutate_all,
+        test_command=options.test_command,
+        timeout_factor=options.timeout_factor,
+        mutation_warning=options.mutation_warning,
+        baselines={},
+        max_workers=options.max_workers,
+    )
     forms = []
     written: list[str] = []
     baseline_failed = False
     survived = False
-    for path in files:
-        result = mutate_file(
-            path,
-            root,
-            runner=runner,
-            covered_lines=_coverage_for(options, root, path),
-            ignore_coverage=options.no_coverage,
-            mutate_all=options.mutate_all,
-            lines=options.lines,
-            test_command=options.test_command,
-            timeout_factor=options.timeout_factor,
-            mutation_warning=options.mutation_warning,
-            baselines=baselines,
-            max_workers=options.max_workers,
-        )
+    for result in results:
         outcome = _record(result, forms, written)
         if outcome == "baseline":
             baseline_failed = True
@@ -558,6 +572,22 @@ def _mutate_files(options: Options, root: Path, files: list[Path]) -> int:
     for path in written:
         print(f"Wrote {path}", file=sys.stderr)
     return _finish(baseline_failed, survived)
+
+
+def _lines_by_file(options: Options, root: Path, files: list[Path]):
+    """Each file's lines: its own --file-lines, or else --lines. Fails with the paths
+    --file-lines names that are not among `files`."""
+
+    named = {(root / path).resolve(): lines for path, lines in options.file_lines.items()}
+    unknown = sorted(
+        path for path, lines in options.file_lines.items()
+        if (root / path).resolve() not in set(files)
+    )
+    if unknown:
+        raise ValueError(
+            "--file-lines names files the run does not mutate: " + ", ".join(unknown)
+        )
+    return lambda path: named.get(path, options.lines)
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -577,14 +607,19 @@ def run(argv: list[str] | None = None) -> int:
     if not files:
         print("No source files to mutate.")
         return 0
+    try:
+        lines = _lines_by_file(options, root, files)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     if not options.scan:
         _restore(root)
     coverage = _prepare_coverage(options, root, files)
     if coverage != 0:
         return coverage
     if options.scan:
-        return _scan(options, root, files)
-    return _mutate_files(options, root, files)
+        return _scan(options, root, files, lines)
+    return _mutate_files(options, root, files, lines)
 
 
 def main(argv: list[str] | None = None) -> None:
